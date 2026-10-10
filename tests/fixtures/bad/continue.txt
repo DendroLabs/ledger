@@ -1,0 +1,5 @@
+# CONTINUE (pointer)
+
+HANDOFF: history/continue/2026-10-01-missing.md
+
+STATUS: board should arrive next week.

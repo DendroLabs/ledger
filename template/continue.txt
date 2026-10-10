@@ -1,0 +1,16 @@
+# CONTINUE (pointer) -- updated YYYY-MM-DD
+
+HANDOFF: none yet -- the first /ledger:updoc writes history/continue/<YYYY-MM-DD-slug>.md and points this line at it
+  ^ read that file IN FULL -- it is the self-contained continuation prompt.
+
+ALSO READ (small, current):
+  - tasks/todo.md       -- open + parked work only
+  - tasks/lessons.md    -- ACTIVE block only
+  - tasks/decisions.md  -- what is already decided; binds before any new choice
+  - tasks/<ledger>.md   -- every other head ledger.toml declares; each binds before its action
+
+ON-DEMAND ONLY (do NOT bulk-read on resume):
+  - history/            -- dated detail; open a file only when a head names it
+  - docs/               -- tracked why/how narratives and bench checklists
+
+STATUS: <2-4 lines. What is in flight. What is billing or on order. The single next action.>

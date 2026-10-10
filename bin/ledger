@@ -1,0 +1,1272 @@
+#!/usr/bin/env python3
+"""ledger: mechanical checks and edits for a project's continuity ledgers.
+
+Heads are the small files read on every resume (continue.txt, tasks/todo.md, tasks/lessons.md)
+plus the line-shaped ledgers a project's ledger.toml declares (decisions, parts, ...). This tool
+measures them, lints their line shapes, writes well-formed lines, peels finished lines to
+history/, and prints a dashboard or a resume packet. It never rewrites a line it did not write.
+
+Commands: status [--all] [DIR...] | lint [DIR] | add LEDGER KEYWORD "STATUS text -- field: v ..."
+          peel [-n] [DIR] | brief [DIR] | grep WORD [DIR] | check (hook) | init [--profile P] [DIR]
+          migrate --dry-run | --apply [--profile P] [DIR] | decider status | on | off | set ...
+"""
+import argparse
+import datetime as dt
+import glob
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    sys.exit("ledger needs Python 3.11+ (tomllib)")
+
+# ---------------------------------------------------------------- fixed core
+CORE_HEADS = {"continue.txt": 2048, "tasks/todo.md": 8192, "tasks/lessons.md": 6144}
+ACTIVE_MAX = 25
+LESSON_DAYS = 14          # updoc expiry for ACTIVE lines
+PARKED_STALE_DAYS = 30
+LEGACY_FACTOR = 4         # a head this many times over budget gets the whole-section peel
+LEDGER_KEYS = ("file", "budget", "fields", "statuses", "binds")  # exactly five; no sixth
+CONFIG = os.environ.get("LEDGER_CONFIG") or os.path.expanduser("~/.config/ledger/config.toml")
+STATE = os.environ.get("LEDGER_STATE") or os.path.expanduser("~/.config/ledger/state.json")
+DATE = r"\d{4}-\d{2}-\d{2}"
+LINE = re.compile(r"^- (" + DATE + r") \[([^\]\s]+)\] (.*)$")
+BULLET = re.compile(r"^- ")
+ETA = re.compile(r"\bETA (" + DATE + r")\b")
+RELATIVE = re.compile(
+    r"\b(next|last) (week|month|year)\b|\btomorrow\b|\byesterday\b|\bin a few days\b"
+    r"|\bend of (the )?week\b|\bcouple of days\b",
+    re.I,
+)
+
+# ---------------------------------------------------------------- profiles
+def _ledger(file, budget, fields, open_, terminal, binds):
+    return {"file": file, "budget": budget, "fields": fields,
+            "statuses": {"open": open_, "terminal": terminal}, "binds": binds}
+
+DECISIONS = _ledger(
+    "tasks/decisions.md", 8192,
+    {"DECIDED": ["over:", "why:", "reopen if:"], "PARKED": ["est. was", "stopped because", "reopen if:"]},
+    ["DECIDED", "PARKED"], ["SUPERSEDED", "CLOSED"],
+    "any design choice, new or revisited")
+PARTS = _ledger(
+    "tasks/parts.md", 4096, ["ETA"],
+    ["ORDERED", "SHIPPED", "ARRIVED", "WRONG-PART"], ["INSTALLED", "RETURNED", "ABANDONED"],
+    "ordering anything")
+RIG = _ledger(
+    "tasks/rig.md", 4096, [],
+    ["CURRENT"], ["REPLACED"],
+    "flashing, wiring, or powering up")
+ENVS = _ledger(
+    "tasks/envs.md", 4096, ["version:"],
+    ["LIVE", "STAGED"], ["RETIRED"],
+    "deploying")
+SPEND = _ledger(
+    "tasks/spend.md", 4096, ["ceiling:"],
+    ["RUNNING", "BILLING"], ["STOPPED", "PAID"],
+    "renting, training, or buying")
+CANON = _ledger(
+    "tasks/canon.md", 8192, [],
+    ["ESTABLISHED"], ["RETCONNED"],
+    "writing a fact about a character, place, or thing")
+THREADS = _ledger(
+    "tasks/threads.md", 4096, [],
+    ["PLANTED"], ["PAID-OFF", "DROPPED"],
+    "closing or paying off a thread")
+CLAIMS = _ledger(
+    "tasks/claims.md", 8192, ["source:"],
+    ["UNVERIFIED", "VERIFIED"], ["RETRACTED"],
+    "citing a claim")
+
+PROFILES = {
+    "core": {"decisions": DECISIONS},
+    "hardware": {"decisions": DECISIONS, "parts": PARTS, "rig": RIG},
+    "software": {"decisions": DECISIONS, "envs": ENVS, "spend": SPEND},
+    "writing": {"decisions": DECISIONS, "canon": CANON, "threads": THREADS},
+    "research": {"decisions": DECISIONS, "claims": CLAIMS},
+}
+
+
+# ---------------------------------------------------------------- config + manifest
+def load_toml(path):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f), None
+    except FileNotFoundError:
+        return {}, None
+    except Exception as e:
+        return {}, str(e)
+
+
+def decider_backend():
+    """Global decider config: (base_url, api_key_env, key_present) or None when not configured."""
+    data, _ = load_toml(CONFIG)
+    d = data.get("decider", {})
+    if not d.get("base_url"):
+        return None
+    env = d.get("api_key_env", "")
+    return {"base_url": d["base_url"], "api_key_env": env, "key_set": bool(env and os.environ.get(env)),
+            "model": d.get("model", ""), "timeout_ms": int(d.get("timeout_ms", 800))}
+
+
+class Manifest:
+    def __init__(self, root):
+        self.root = root
+        self.path = os.path.join(root, "ledger.toml")
+        self.present = os.path.isfile(self.path)
+        self.findings = []
+        data, err = load_toml(self.path) if self.present else ({}, None)
+        if err:
+            self.findings.append(("ledger.toml", 0, "MANIFEST", "cannot parse: %s" % err))
+        proj = data.get("project", {})
+        self.profile = proj.get("profile", "core")
+        self.name = proj.get("name", os.path.basename(os.path.abspath(root)))
+        if self.profile not in PROFILES:
+            self.findings.append(("ledger.toml", 0, "MANIFEST",
+                                  "unknown profile %r (one of %s)" % (self.profile, ", ".join(PROFILES))))
+            self.profile = "core"
+        self.decider = bool(data.get("decider", {}).get("enabled", False))
+        self.synonyms = {k: [str(x) for x in v] for k, v in data.get("synonyms", {}).items()}
+        self.ledgers = {k: dict(v) for k, v in PROFILES[self.profile].items()}
+        for name, spec in data.get("ledger", {}).items():
+            extra = sorted(set(spec) - set(LEDGER_KEYS))
+            if extra:
+                self.findings.append(("ledger.toml", 0, "MANIFEST",
+                                      "[ledger.%s] has a sixth field: %s (allowed: %s)"
+                                      % (name, ", ".join(extra), ", ".join(LEDGER_KEYS))))
+            base = dict(self.ledgers.get(name, _ledger("tasks/%s.md" % name, 4096, [], [], [], "")))
+            base.update({k: spec[k] for k in LEDGER_KEYS if k in spec})
+            self.ledgers[name] = base
+
+    def decider_mode(self):
+        if not self.decider:
+            return "off"
+        b = decider_backend()
+        if not b:
+            return "enabled, no backend in %s -> grep" % CONFIG
+        return "%s (%s %s)" % (b["base_url"], b["api_key_env"] or "no key env",
+                               "set" if b["key_set"] else "UNSET")
+
+    def expand(self, word):
+        words = {word.lower()}
+        for key, vals in self.synonyms.items():
+            group = {key.lower()} | {v.lower() for v in vals}
+            if word.lower() in group:
+                words |= group
+        return sorted(words)
+
+
+# ---------------------------------------------------------------- helpers
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def parse_date(s):
+    try:
+        return dt.date.fromisoformat(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def sections(text):
+    """Yield (header, [(lineno, line), ...]) per '## ' block; header '' before the first."""
+    cur, lines = "", []
+    for n, line in enumerate(text.splitlines(), 1):
+        if line.startswith("## "):
+            yield cur, lines
+            cur, lines = line[3:].strip(), []
+        else:
+            lines.append((n, line))
+    yield cur, lines
+
+
+def ledger_lines(text):
+    """Every bullet line in a ledger file as (lineno, raw, match-or-None)."""
+    for n, line in enumerate(text.splitlines(), 1):
+        if BULLET.match(line):
+            yield n, line, LINE.match(line)
+
+
+def segments(body):
+    return [s.strip() for s in body.split(" -- ")]
+
+
+def vocab_of(spec):
+    return set(spec["statuses"].get("open", [])) | set(spec["statuses"].get("terminal", []))
+
+
+def status_of(body, vocab):
+    for seg in segments(body):
+        tok = seg.split()[0].rstrip(":") if seg.split() else ""
+        if tok in vocab:
+            return tok
+    return None
+
+
+def has_field(body, label):
+    label = label.lower()
+    return any(seg.lower().startswith(label) for seg in segments(body))
+
+
+def check_line(spec, body):
+    """Shape findings for one ledger line body (after '- DATE [kw] '). Returns (status, [msgs])."""
+    vocab = vocab_of(spec)
+    st = status_of(body, vocab)
+    if vocab and not st:
+        return None, [("STATUS", "no status from {%s}" % ", ".join(sorted(vocab)))]
+    fields = spec["fields"]
+    required = fields.get(st, []) if isinstance(fields, dict) else fields
+    return st, [("FIELD", "%s line lacks '%s'" % (st, label)) for label in required if not has_field(body, label)]
+
+
+def normalise(body):
+    return re.sub(r"\s+", " ", body.strip().lower())
+
+
+def is_project(d):
+    return os.path.isfile(os.path.join(d, "continue.txt")) or os.path.isdir(os.path.join(d, "tasks"))
+
+
+def slug_file(root, ledger_name, today, kind="peel"):
+    return os.path.join(root, "history", ledger_name, "%s-%s.md" % (today, kind))
+
+
+# ---------------------------------------------------------------- lint
+def lint(root, today):
+    """Return (findings, facts). findings: (file, line, CODE, message)."""
+    m = Manifest(root)
+    F = list(m.findings)
+    facts = {"manifest": m, "sizes": {}, "over": [], "handoff": None, "updated": None,
+             "active": 0, "open": {}, "parked_stale": [], "overdue": [], "hazards": []}
+
+    def size_check(rel, budget):
+        p = os.path.join(root, rel)
+        if not os.path.isfile(p):
+            return None
+        n = os.path.getsize(p)
+        facts["sizes"][rel] = (n, budget)
+        if n > budget:
+            facts["over"].append(rel)
+            F.append((rel, 0, "BUDGET", "%d B over the %d B budget" % (n, budget)))
+        return read(p)
+
+    def relative_dates(rel, text):
+        """A head's preamble (before its first '## ') and blockquotes explain the rules and
+        may name the forbidden words; only content lines are checked."""
+        for header, lines in sections(text):
+            if header == "" and "## " in text:
+                continue
+            for n, line in lines:
+                if line.lstrip().startswith(">"):
+                    continue
+                hit = RELATIVE.search(line)
+                if hit:
+                    F.append((rel, n, "RELDATE", "relative date %r; use YYYY-MM-DD" % hit.group(0)))
+
+    text = size_check("continue.txt", CORE_HEADS["continue.txt"])
+    if text is not None:
+        hit = re.search(r"updated (" + DATE + ")", text)
+        facts["updated"] = parse_date(hit.group(1)) if hit else None
+        if not facts["updated"]:
+            F.append(("continue.txt", 1, "DATE", "no 'updated YYYY-MM-DD' in the header"))
+        hit = re.search(r"^HANDOFF:\s*(\S+)", text, re.M)
+        if hit and hit.group(1).startswith("history/"):
+            facts["handoff"] = hit.group(1)
+            if not os.path.isfile(os.path.join(root, hit.group(1))):
+                F.append(("continue.txt", 0, "HANDOFF", "points at missing file %s" % hit.group(1)))
+        relative_dates("continue.txt", text)
+
+    text = size_check("tasks/todo.md", CORE_HEADS["tasks/todo.md"])
+    if text is not None:
+        for header, lines in sections(text):
+            for n, line in lines:
+                if re.match(r"^\s*- \[[xX]\]", line):
+                    F.append(("tasks/todo.md", n, "TODO-DONE", "done item; delete it (git keeps it)"))
+                if header.lower().startswith("parked") and BULLET.match(line) and "decisions" in m.ledgers:
+                    F.append(("tasks/todo.md", n, "PARKED-HOME",
+                              "parked lines live in tasks/decisions.md; link from here"))
+        relative_dates("tasks/todo.md", text)
+
+    text = size_check("tasks/lessons.md", CORE_HEADS["tasks/lessons.md"])
+    if text is not None:
+        blocks = dict(sections(text))
+        if "ACTIVE" not in blocks:
+            F.append(("tasks/lessons.md", 0, "LEGACY", "no '## ACTIVE' block; migrate (MIGRATION.md step 1)"))
+        else:
+            active = [(n, l) for n, l in blocks["ACTIVE"] if BULLET.match(l)]
+            facts["active"] = len(active)
+            if len(active) > ACTIVE_MAX:
+                F.append(("tasks/lessons.md", 0, "ACTIVE-COUNT",
+                          "%d ACTIVE lines; max %d (peel the oldest)" % (len(active), ACTIVE_MAX)))
+            for n, line in active:
+                if not LINE.match(line):
+                    F.append(("tasks/lessons.md", n, "SHAPE", "want '- YYYY-MM-DD [keyword] rule -> history/...'"))
+        relative_dates("tasks/lessons.md", text)
+
+    for name, spec in m.ledgers.items():
+        rel = spec["file"]
+        text = size_check(rel, spec["budget"])
+        if text is None:
+            continue
+        open_ = set(spec["statuses"].get("open", []))
+        counts = {}
+        for n, raw, mt in ledger_lines(text):
+            if not mt:
+                F.append((rel, n, "SHAPE", "want '- YYYY-MM-DD [keyword] ...'"))
+                continue
+            d, kw, body = mt.groups()
+            when = parse_date(d)
+            if not when:
+                F.append((rel, n, "DATE", "%s is not a real date" % d))
+            st, msgs = check_line(spec, body)
+            F.extend((rel, n, code, msg) for code, msg in msgs)
+            if not st:
+                continue
+            counts[st] = counts.get(st, 0) + 1
+            if st in open_ and when:
+                eta = ETA.search(body)
+                if eta and parse_date(eta.group(1)) and parse_date(eta.group(1)) < today:
+                    facts["overdue"].append((rel, n, kw, eta.group(1), st))
+                if st == "PARKED" and (today - when).days > PARKED_STALE_DAYS:
+                    facts["parked_stale"].append((rel, n, kw, (today - when).days))
+        facts["open"][name] = {k: v for k, v in counts.items() if k in open_}
+        relative_dates(rel, text)
+
+    text = read(os.path.join(root, "CLAUDE.md"))
+    if text:
+        blocks = dict(sections(text))
+        facts["hazards"] = [l for _, l in blocks.get("Hazards", []) if BULLET.match(l) and "<system>" not in l]
+
+    F.sort(key=lambda f: (f[0], f[1], f[2]))
+    return F, facts
+
+
+# ---------------------------------------------------------------- status
+def kb(n):
+    return "%d KB" % (n // 1024) if n % 1024 == 0 else "%.1f KB" % (n / 1024)
+
+
+def status_one(root, today, out):
+    F, facts = lint(root, today)
+    m = facts["manifest"]
+    w = out.write
+    w("LEDGER STATUS  %s  (profile %s, decider %s)  %s\n" % (os.path.abspath(root), m.profile, m.decider_mode(), today))
+    w("+----------------------+----------+--------+------+\n")
+    w("| head                 |     size | budget | ok   |\n")
+    w("+----------------------+----------+--------+------+\n")
+    for rel in list(CORE_HEADS) + [s["file"] for s in m.ledgers.values()]:
+        if rel in facts["sizes"]:
+            n, b = facts["sizes"][rel]
+            w("| %-20s | %8s | %6s | %-4s |\n" % (rel, "%d B" % n, kb(b), "OVER" if n > b else "PASS"))
+        else:
+            w("| %-20s | %8s | %6s | %-4s |\n" % (rel, "-", "-", "none"))
+    w("+----------------------+----------+--------+------+\n")
+    if facts["updated"]:
+        age = (today - facts["updated"]).days
+        w("Handoff: %s  |  updated %s (%d day%s ago)\n"
+          % (facts["handoff"] or "none", facts["updated"], age, "" if age == 1 else "s"))
+    else:
+        w("Handoff: %s  |  updated: unknown\n" % (facts["handoff"] or "none"))
+    for name, counts in facts["open"].items():
+        summary = ", ".join("%d %s" % (v, k.lower()) for k, v in sorted(counts.items())) or "0 open"
+        w("%s: %s\n" % (name.capitalize(), summary))
+    w("Lessons ACTIVE: %d of %d  |  Hazards: %d\n" % (facts["active"], ACTIVE_MAX, len(facts["hazards"])))
+    for rel, n, kw, eta, st in facts["overdue"]:
+        w("OVERDUE  %s:%d [%s] ETA %s, still %s\n" % (rel, n, kw, eta, st))
+    for rel, n, kw, days in facts["parked_stale"]:
+        w("STALE    %s:%d [%s] parked %d days; decide: reopen or close\n" % (rel, n, kw, days))
+    w("Lint: %d finding%s%s\n" % (len(F), "" if len(F) == 1 else "s", "" if not F else " (run: ledger lint)"))
+    w("CLI: %s\n" % os.path.abspath(__file__))
+    return F
+
+
+def status_all(dirs, today, out):
+    rows = []
+    for d in dirs:
+        if not is_project(d):
+            continue
+        F, facts = lint(d, today)
+
+        def cell(rel):
+            if rel not in facts["sizes"]:
+                return "-"
+            n, b = facts["sizes"][rel]
+            return ("%dK*" if n > b else "%dK") % max(1, round(n / 1024))
+
+        age = (today - facts["updated"]).days if facts["updated"] else None
+        rows.append((os.path.basename(os.path.abspath(d)), facts["manifest"].profile[:4],
+                     cell("continue.txt"), cell("tasks/todo.md"), cell("tasks/lessons.md"),
+                     cell("tasks/decisions.md"), "-" if age is None else str(age), str(len(F))))
+    w = out.write
+    w("LEDGER STATUS --all  %s   (* = over budget; days = since continue.txt updated)\n" % today)
+    w("+----------------------------+------+-------+-------+-------+-------+------+------+\n")
+    w("| project                    | prof |  cont |  todo | lessn |  decs | days | lint |\n")
+    w("+----------------------------+------+-------+-------+-------+-------+------+------+\n")
+    for r in rows:
+        w("| %-26.26s | %-4s | %5s | %5s | %5s | %5s | %4s | %4s |\n" % r)
+    w("+----------------------------+------+-------+-------+-------+-------+------+------+\n")
+    w("%d projects\n" % len(rows))
+
+
+# ---------------------------------------------------------------- add
+def pick_section(text, status):
+    """Line index to insert at: end of the '## ' section whose header shares a word stem with
+    the status (Parked/PARKED, On order/ORDERED), else end of the first section, else EOF."""
+    lines = text.splitlines()
+    heads = [(i, l[3:].strip()) for i, l in enumerate(lines) if l.startswith("## ")]
+    if not heads:
+        return len(lines)
+    st = status.lower()
+    chosen = heads[0][0]
+    for i, h in heads:
+        words = [w for w in re.findall(r"[a-z]+", h.lower()) if len(w) >= 4]
+        if any(st.startswith(w) or w.startswith(st) for w in words):
+            chosen = i
+            break
+    end = len(lines)
+    for i, _ in heads:
+        if i > chosen:
+            end = i
+            break
+    while end > chosen + 1 and lines[end - 1].strip() == "":
+        end -= 1
+    return end
+
+
+def add(root, today, ledger, keyword, text, out):
+    m = Manifest(root)
+    if ledger == "lessons":
+        return add_lesson(root, today, keyword, text, out)
+    if ledger not in m.ledgers:
+        out.write("no ledger %r in this project (have: %s)\n" % (ledger, ", ".join(m.ledgers)))
+        return 2
+    spec = m.ledgers[ledger]
+    body = text.strip()
+    first = body.split()[0] if body.split() else ""
+    if first in vocab_of(spec) and not first.endswith(":"):
+        body = first + ":" + body[len(first):]   # 'DECIDED x' -> 'DECIDED: x'
+    st, msgs = check_line(spec, body)
+    if msgs:
+        for code, msg in msgs:
+            out.write("REFUSED %s %s\n" % (code, msg))
+        return 1
+    rel = spec["file"]
+    path = os.path.join(root, rel)
+    cur = read(path)
+    if cur is None:
+        cur = "# %s\n\n## Active\n" % ledger.capitalize()
+    new_norm = normalise(body)
+    new_head = normalise(segments(body)[0])
+    for n, raw, mt in ledger_lines(cur):
+        if not mt:
+            continue
+        _, kw, old = mt.groups()
+        if normalise(old) == new_norm or (kw == keyword and normalise(segments(old)[0]) == new_head):
+            out.write("DUPLICATE %s:%d already says this:\n  %s\n" % (rel, n, raw))
+            return 1
+    line = "- %s [%s] %s" % (today, keyword, body)
+    lines = cur.splitlines()
+    at = pick_section(cur, st)
+    lines.insert(at, line)
+    new = "\n".join(lines) + "\n"
+    new = re.sub(r"^As of: " + DATE, "As of: %s" % today, new, count=1, flags=re.M)
+    write(path, new)
+    out.write("ADDED %s:%d\n  %s\n" % (rel, at + 1, line))
+    return 0
+
+
+def add_lesson(root, today, keyword, text, out):
+    rel = "tasks/lessons.md"
+    path = os.path.join(root, rel)
+    cur = read(path)
+    if cur is None:
+        cur = "# Lessons\n\n## ACTIVE\n"
+    blocks = dict(sections(cur))
+    if "ACTIVE" not in blocks:
+        out.write("REFUSED LEGACY tasks/lessons.md has no '## ACTIVE' block; migrate first\n")
+        return 1
+    active = [l for _, l in blocks["ACTIVE"] if BULLET.match(l)]
+    if len(active) >= ACTIVE_MAX:
+        out.write("REFUSED ACTIVE-COUNT %d lines already; peel first (ledger peel)\n" % len(active))
+        return 1
+    for l in active:
+        mt = LINE.match(l)
+        if mt and normalise(mt.group(3)) == normalise(text):
+            out.write("DUPLICATE %s already says this:\n  %s\n" % (rel, l))
+            return 1
+    line = "- %s [%s] %s" % (today, keyword, text.strip())
+    lines = cur.splitlines()
+    at = pick_section(cur, "ACTIVE")
+    lines.insert(at, line)
+    write(path, "\n".join(lines) + "\n")
+    out.write("ADDED %s:%d\n  %s\n" % (rel, at + 1, line))
+    return 0
+
+
+# ---------------------------------------------------------------- peel
+def peel(root, today, dry, out):
+    """Move finished lines verbatim out of the heads into history/<ledger>/<date>-peel.md."""
+    m = Manifest(root)
+    moved = 0
+
+    def move(rel, hist_name, keep, gone):
+        nonlocal moved
+        if not gone:
+            return
+        moved += len(gone)
+        dest = slug_file(root, hist_name, today)
+        out.write("%s%s -> %s (%d line%s)\n" % ("would move " if dry else "moved ", rel,
+                  os.path.relpath(dest, root), len(gone), "" if len(gone) == 1 else "s"))
+        for l in gone:
+            out.write("  %s\n" % l)
+        if dry:
+            return
+        old = read(dest) or ""
+        block = "\n## peeled %s from %s\n\n%s\n" % (today, rel, "\n".join(gone))
+        write(dest, old + block)
+        write(os.path.join(root, rel), "\n".join(keep) + "\n")
+
+    text = read(os.path.join(root, "tasks/todo.md"))
+    if text is not None:
+        keep, gone = [], []
+        for l in text.splitlines():
+            (gone if re.match(r"^\s*- \[[xX]\]", l) else keep).append(l)
+        move("tasks/todo.md", "todo", keep, gone)
+
+    text = read(os.path.join(root, "tasks/lessons.md"))
+    if text is not None and "## ACTIVE" in text:
+        keep, gone, in_active = [], [], False
+        active_lines = []
+        for l in text.splitlines():
+            if l.startswith("## "):
+                in_active = l[3:].strip() == "ACTIVE"
+            if in_active and BULLET.match(l):
+                active_lines.append(l)
+        expired = set()
+        dated = []
+        for l in active_lines:
+            mt = LINE.match(l)
+            when = parse_date(mt.group(1)) if mt else None
+            if when and (today - when).days > LESSON_DAYS:
+                expired.add(l)
+            dated.append((when or dt.date.min, l))
+        survivors = [l for _, l in sorted(dated) if l not in expired]
+        for _, l in sorted(dated)[: max(0, len(survivors) - ACTIVE_MAX)]:
+            expired.add(l)  # oldest first until the block fits
+        for l in text.splitlines():
+            (gone if l in expired else keep).append(l)
+        move("tasks/lessons.md", "lessons", keep, gone)
+
+    for name, spec in m.ledgers.items():
+        text = read(os.path.join(root, spec["file"]))
+        if text is None:
+            continue
+        terminal = set(spec["statuses"].get("terminal", []))
+        keep, gone = [], []
+        for l in text.splitlines():
+            mt = LINE.match(l)
+            if mt and status_of(mt.group(3), terminal):
+                gone.append(l)
+            else:
+                keep.append(l)
+        move(spec["file"], name, keep, gone)
+
+    out.write("%d line%s %s\n" % (moved, "" if moved == 1 else "s", "to move" if dry else "moved"))
+    return 0
+
+
+# ---------------------------------------------------------------- brief
+TRUNCATE_LINES = 40
+
+
+def brief(root, today, out):
+    """The resume packet. Dashboard first: Claude Code persists a hook stdout over ~10 KB to a
+    file and shows the model a 2 KB preview, so the dashboard (clock, OVER/STALE, CLI: path) and
+    the continue.txt pointer must both sit in the first 2 KB. Then the heads in orientation order.
+    Reads nothing under history/ except the handoff. A head over its budget is cut to its first
+    lines with a notice: the packet must stay small even on a legacy project, and the notice is
+    the report that starts the peel conversation."""
+    m = Manifest(root)
+    budgets = dict(CORE_HEADS, **{s["file"]: s["budget"] for s in m.ledgers.values()})
+    total = 0
+    out.write("===== dashboard =====\n")
+    status_one(root, today, out)
+    decider_hint(today, out)
+    out.write("\n")
+
+    def show(title, text, rel=None):
+        nonlocal total
+        if text is None:
+            return
+        n = len(text.encode())
+        if rel in budgets and n > budgets[rel]:
+            lines = text.splitlines()
+            text = "\n".join(lines[:TRUNCATE_LINES]) + (
+                "\n[OVER BUDGET: %s is %s against %s; %d more lines not shown. "
+                "Run: ledger migrate --dry-run]" % (rel, kb(n), kb(budgets[rel]), max(0, len(lines) - TRUNCATE_LINES)))
+        total += len(text.encode())
+        out.write("===== %s =====\n%s\n\n" % (title, text.rstrip()))
+
+    cont = read(os.path.join(root, "continue.txt"))
+    show("continue.txt", cont, "continue.txt")
+    if cont:
+        hit = re.search(r"^HANDOFF:\s*(history/\S+)", cont, re.M)
+        if hit:
+            show(hit.group(1), read(os.path.join(root, hit.group(1))))
+    show("tasks/todo.md", read(os.path.join(root, "tasks/todo.md")), "tasks/todo.md")
+    lessons = read(os.path.join(root, "tasks/lessons.md"))
+    if lessons:
+        blocks = dict(sections(lessons))
+        if "ACTIVE" in blocks:
+            show("tasks/lessons.md (ACTIVE only)", "\n".join(l for _, l in blocks["ACTIVE"]))
+        else:
+            show("tasks/lessons.md (LEGACY: first %d lines)" % TRUNCATE_LINES,
+                 "\n".join(lessons.splitlines()[:TRUNCATE_LINES]))
+    for name, spec in m.ledgers.items():
+        show(spec["file"], read(os.path.join(root, spec["file"])), spec["file"])
+    claude = read(os.path.join(root, "CLAUDE.md"))
+    if claude:
+        blocks = dict(sections(claude))
+        if "Hazards" in blocks:
+            show("CLAUDE.md Hazards", "\n".join(l for _, l in blocks["Hazards"] if BULLET.match(l)))
+    out.write("BRIEF SIZE: %d B (heads + handoff + hazards)\n" % total)
+    return 0
+
+
+# ---------------------------------------------------------------- surface
+STOP = set("""a an and are as at be by for from has have how in is it its of on or that the this to
+was we what when where which will with you your can could should would do does did not no yes
+make need want let use using into about after before over under then than our out up""".split())
+SURFACE_MAX = 8
+SURFACE_NOUL = 0.70         # measured 2026-10-10 on 50 prompts (docs/measure): F1 0.80 vs grep 0.46, recall 0.91
+DECIDER_MAX_BYTES = 160_000  # ~40k tokens: keeps state + questions inside the backend's 64k budget
+Q_LINE = ("Does the prompt in state touch the subject this ledger line settles, "
+          "or would acting on it contradict or depend on this line?")
+Q_HAZARD = ("Does the prompt in state involve doing what this hazard warns about, "
+            "so that its GUARD applies?")
+Q_TRUE = "the prompt touches this ledger line"
+Q_FALSE = "the prompt does not touch this ledger line"
+
+
+class DeciderError(Exception):
+    """str(e) is the short reason printed in the surface header. Never carries the key."""
+
+
+def prompt_words(text):
+    return {w for w in re.findall(r"[a-z][a-z0-9_-]{2,}", text.lower()) if w not in STOP}
+
+
+def candidates(m, root):
+    """The lines surface can return: open-status lines of every ledger, then the Hazards bullets.
+    Each is (where, raw, kw, body, kind); kind is "line" or "hazard" (kw and body None)."""
+    cands = []
+    for name, spec in m.ledgers.items():
+        t = read(os.path.join(root, spec["file"]))
+        if not t:
+            continue
+        open_ = set(spec["statuses"].get("open", []))
+        for n, raw, mt in ledger_lines(t):
+            if not mt:
+                continue
+            _, kw, body = mt.groups()
+            if open_ and status_of(body, open_) is None:
+                continue
+            cands.append(("%s:%d" % (spec["file"], n), raw, kw, body, "line"))
+    claude = read(os.path.join(root, "CLAUDE.md"))
+    if claude:
+        for n, l in dict(sections(claude)).get("Hazards", []):
+            if BULLET.match(l) and "<system>" not in l:
+                cands.append(("CLAUDE.md:%d HAZARD" % n, l, None, None, "hazard"))
+    return cands
+
+
+def decider_gate(m):
+    """The backend to call, or DeciderError with the reason the decider cannot run."""
+    if not m.decider:
+        raise DeciderError("project disabled")
+    b = decider_backend()
+    if not b:
+        raise DeciderError("no backend")
+    if not b["key_set"]:
+        raise DeciderError("key unset")
+    if not b["base_url"].startswith(("http://", "https://")):
+        raise DeciderError("unsupported url")
+    return b
+
+
+def decider_scores(cands, text, backend):
+    """One POST: the prompt is the state, one noul question per candidate. Returns
+    (model_id, [(noul, where, raw)]) sorted by noul descending; raises DeciderError on any failure."""
+    questions = {}
+    for i, (where, raw, kw, body, kind) in enumerate(cands):
+        questions["q%d" % i] = {"type": "noul",
+                                "instructions": {"ledger_line": raw,
+                                                 "question": Q_HAZARD if kind == "hazard" else Q_LINE},
+                                "criteria": {"true": Q_TRUE, "false": Q_FALSE}}
+    payload = json.dumps({"state": text, "model": backend["model"] or "jev-latest",
+                          "questions": questions}).encode()
+    if len(payload) > DECIDER_MAX_BYTES:
+        raise DeciderError("request too large")
+    req = urllib.request.Request(backend["base_url"].rstrip("/") + "/systemone", data=payload, method="POST",
+                                 headers={"Authorization": "Bearer " + os.environ[backend["api_key_env"]],
+                                          "Content-Type": "application/json", "User-Agent": "ledger-cli"})
+    try:
+        # urlopen's timeout is per socket operation, not wall-clock; fine for ~200 ms calls.
+        with urllib.request.urlopen(req, timeout=backend["timeout_ms"] / 1000) as r:
+            resp = json.load(r)
+        scored = []
+        for i, (where, raw, kw, body, kind) in enumerate(cands):
+            v = resp["answers"]["q%d" % i]["noul"]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+                raise ValueError("noul out of range")
+            scored.append((float(v), where, raw))
+        model = str(resp["model"])
+    except urllib.error.HTTPError as e:
+        raise DeciderError("http %d" % e.code)
+    except TimeoutError:
+        raise DeciderError("timeout")
+    except urllib.error.URLError as e:
+        raise DeciderError("timeout" if isinstance(e.reason, TimeoutError) else "unreachable")
+    except OSError:
+        raise DeciderError("unreachable")
+    except (ValueError, KeyError, TypeError, http.client.HTTPException):
+        raise DeciderError("bad response")
+    scored.sort(key=lambda h: -h[0])
+    return model, scored
+
+
+def decider_surface(root, text):
+    """Importable entry for the measurement script: every candidate with its noul, no threshold,
+    no cap. Raises DeciderError so the caller can count fallbacks. (None, []) when nothing to score."""
+    m = Manifest(root)
+    cands = candidates(m, root) if prompt_words(text) else []
+    if not cands:
+        return None, []
+    return decider_scores(cands, text, decider_gate(m))
+
+
+def surface(root, text, out, decider=False):
+    """Lines in the binding ledgers (open statuses) and the Hazards block that the prompt touches.
+    Grep mode: a line scores 3 per keyword or synonym hit and 1 per other shared word; a line
+    needs a keyword hit or 2 shared words. Silent when nothing scores, so most prompts cost nothing.
+    decider=True (the --decider flag, or the hook in a project with [decider] enabled) scores every
+    candidate with the decision model instead and lists those at or above SURFACE_NOUL; any failure
+    falls back to grep and names the reason in the header."""
+    m = Manifest(root)
+    words = prompt_words(text)
+    if not words:
+        return 0
+    cands = candidates(m, root)
+    if not cands:
+        return 0
+    mode = "grep mode"
+    if decider:
+        try:
+            model, scored = decider_scores(cands, text, decider_gate(m))
+        except DeciderError as e:
+            mode = "grep mode, decider fallback: %s" % e
+        else:
+            kept = [h for h in scored if h[0] >= SURFACE_NOUL][:SURFACE_MAX]
+            if not kept:
+                return 0
+            out.write("LEDGER: lines this prompt touches (decider %s). A DECIDED line binds; "
+                      "a HAZARD line has a GUARD.\n" % model)
+            for noul, where, raw in kept:
+                out.write("  %.2f  %s  %s\n" % (noul, where, raw))
+            return 0
+    low = text.lower()
+    expanded = set(words)
+    for key, vals in m.synonyms.items():  # a phrase synonym ("power supply") matches the whole prompt
+        if key.lower() in words or any(v.lower() in low for v in vals):
+            expanded.add(key.lower())
+            expanded.update(v.lower() for v in vals)
+    hits = []
+    for where, raw, kw, body, kind in cands:
+        if kind == "line":
+            kw_hit = kw.lower() in expanded
+            shared = {w for w in words if re.search(r"\b" + re.escape(w), body.lower())}
+            s = (3 if kw_hit else 0) + len(shared)
+            if kw_hit or len(shared) >= 2:
+                hits.append((s, where, raw))
+        else:
+            shared = {w for w in words if re.search(r"\b" + re.escape(w), raw.lower())}
+            if len(shared) >= 2:
+                hits.append((len(shared) + 2, where, raw))
+    if not hits:
+        return 0
+    hits.sort(key=lambda h: -h[0])
+    out.write("LEDGER: lines this prompt touches (%s). A DECIDED line binds; a HAZARD line has a GUARD.\n" % mode)
+    for s, where, raw in hits[:SURFACE_MAX]:
+        out.write("  %s  %s\n" % (where, raw))
+    return 0
+
+
+# ---------------------------------------------------------------- grep
+def grep(root, word, out):
+    m = Manifest(root)
+    words = m.expand(word)
+    pat = re.compile("|".join(re.escape(w) for w in words), re.I)
+    targets = ["continue.txt", "CLAUDE.md", "tasks", "history", "docs"]
+    hits = 0
+    for t in targets:
+        p = os.path.join(root, t)
+        files = [p] if os.path.isfile(p) else sorted(glob.glob(os.path.join(p, "**", "*"), recursive=True))
+        for f in files:
+            if not os.path.isfile(f) or os.path.getsize(f) > 2_000_000:
+                continue
+            text = read(f)
+            if text is None:
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                if pat.search(line):
+                    hits += 1
+                    out.write("%s:%d: %s\n" % (os.path.relpath(f, root), n, line.strip()))
+    out.write("%d hit%s for %s\n" % (hits, "" if hits == 1 else "s", " | ".join(words)))
+    return 0 if hits else 1
+
+
+# ---------------------------------------------------------------- state + decider config
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state):
+    try:
+        write(STATE, json.dumps(state))
+    except OSError:
+        pass
+
+
+def decider_hint(today, out):
+    """One line, once per machine, when no decision model is configured: surfacing is grep-only
+    and here is the opt-in. Printed by brief so it appears at the first session start."""
+    if decider_backend() is not None:
+        return
+    state = load_state()
+    if state.get("decider-hint"):
+        return
+    out.write("Surfacing is grep-only (no decision model configured). Optional: `ledger decider set --base-url URL\n"
+              "--api-key-env VAR`, then `ledger decider on` in each project whose prompts may leave the machine. Shown once.\n")
+    state["decider-hint"] = str(today)
+    save_state(state)
+
+
+def decider_cmd(root, action, a, today, out):
+    """Surfacing mode. status: what is configured; on/off: the per-project flag in ledger.toml;
+    set: the global backend in CONFIG. Two plain files; nothing here needs a reinstall."""
+    root = os.path.abspath(root)
+    w = out.write
+    b = decider_backend()
+    if action == "set":
+        if not a.base_url or not a.api_key_env:
+            w("usage: ledger decider set --base-url URL --api-key-env VAR [--model M] [--timeout-ms N]\n")
+            return 2
+        if not re.match(r"https?://", a.base_url):
+            w("--base-url must start with http:// or https://\n")
+            return 2
+        data, err = load_toml(CONFIG)
+        if err:
+            w("%s does not parse (%s); fix or remove it first\n" % (CONFIG, err))
+            return 2
+        if os.path.isfile(CONFIG):
+            bak = "%s.bak-%s" % (CONFIG, today)
+            write(bak, read(CONFIG) or "")
+            w("backed up %s -> %s\n" % (CONFIG, bak))
+        data["decider"] = {"base_url": a.base_url, "api_key_env": a.api_key_env,
+                           "model": a.model or "", "timeout_ms": int(a.timeout_ms)}
+        lines = ["# Ledger global config. [decider] is the decision model `ledger surface --decider` and the",
+                 "# UserPromptSubmit hook use, only in a project whose ledger.toml has [decider] enabled = true.",
+                 "# The API key lives in the environment variable named by api_key_env, never in this file."]
+        for table, kv in data.items():
+            lines += ["", "[%s]" % table]
+            for k, v in kv.items():
+                lines.append("%s = %s" % (k, json.dumps(v) if isinstance(v, (str, list)) else str(v).lower()
+                                          if isinstance(v, bool) else str(v)))
+        write(CONFIG, "\n".join(lines) + "\n")
+        b = decider_backend()
+        w("backend: %s model %s, key in $%s (%s)  [%s]\n"
+          % (b["base_url"], b["model"] or "server default", b["api_key_env"], "set" if b["key_set"] else "UNSET", CONFIG))
+        if not b["key_set"]:
+            w("export %s in the shell that starts Claude Code (hooks read it) and restart Claude Code.\n" % b["api_key_env"])
+        w("No project sends anything until `ledger decider on` is run in it.\n")
+        return 0
+    m = Manifest(root)
+    if action == "status":
+        if b:
+            w("backend: %s model %s, key in $%s (%s)  [%s]\n"
+              % (b["base_url"], b["model"] or "server default", b["api_key_env"], "set" if b["key_set"] else "UNSET", CONFIG))
+        else:
+            w("backend: none (%s has no [decider] base_url); surfacing is grep in every project\n" % CONFIG)
+        w("project %s: [decider] enabled = %s -> %s\n" % (root, str(m.decider).lower(), m.decider_mode()))
+        return 0
+    path = os.path.join(root, "ledger.toml")
+    text = read(path)
+    if text is None:
+        w("no ledger.toml in %s: run `ledger init` first\n" % root)
+        return 2
+    val = "true" if action == "on" else "false"
+    hit = re.search(r"^\[decider\][^\[]*?^(enabled\s*=\s*)(true|false)", text, re.M | re.S)
+    if hit:
+        new = text[:hit.start(2)] + val + text[hit.end(2):]
+    elif re.search(r"^\[decider\]", text, re.M):
+        new = re.sub(r"^\[decider\]", "[decider]\nenabled = %s" % val, text, count=1, flags=re.M)
+    else:
+        new = text.rstrip("\n") + "\n\n[decider]\nenabled = %s\n" % val
+    write(path, new)
+    if action == "off":
+        w("OFF: surfacing in %s is grep-only; nothing leaves the machine. (%s)\n" % (root, path))
+    elif b:
+        w("ON: prompts typed in %s and its open ledger lines will be POSTed to %s (key $%s %s). (%s)\n"
+          % (root, b["base_url"], b["api_key_env"], "set" if b["key_set"] else "UNSET", path))
+    else:
+        w("ON, but no backend is configured: surfacing stays grep until `ledger decider set`. (%s)\n" % path)
+    return 0
+
+
+# ---------------------------------------------------------------- check (hook)
+def check(today, stdin, err):
+    """PostToolUse hook: report a head that is over budget AND grew. Exit 2 feeds the message
+    back to Claude; exit 0 is silent. First sighting of a file never nags (legacy projects)."""
+    try:
+        data = json.load(stdin)
+    except Exception:
+        return 0
+    cwd = data.get("cwd") or os.getcwd()
+    if not is_project(cwd):
+        return 0
+    _, facts = lint(cwd, today)
+    state = load_state()
+    prev = state.get(cwd, {})
+    cur = {rel: n for rel, (n, _) in facts["sizes"].items()}
+    msgs = []
+    for rel, (n, budget) in facts["sizes"].items():
+        if n > budget and n > prev.get(rel, n):
+            msgs.append("HEAD BUDGET: %s is %s (budget %s) and grew. Report it and offer: "
+                        "peel (ledger peel -n shows what moves) or promote a rule out of the head."
+                        % (rel, kb(n), kb(budget)))
+    state[cwd] = cur
+    save_state(state)
+    if msgs:
+        err.write("\n".join(msgs) + "\n")
+        return 2
+    return 0
+
+
+# ---------------------------------------------------------------- init
+TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "template")
+PLACEHOLDER = "YYYY-MM-DD"
+
+
+def _or(words):
+    return words[0] if len(words) < 2 else ", ".join(words[:-1]) + " or " + words[-1]
+
+
+def template_text(rel, m, today):
+    """template/<rel> rendered for manifest m: CLAUDE.md gets the profile's heads, grep lines and
+    budgets; every head gets today stamped where the template says YYYY-MM-DD. A declared ledger
+    with no template gets the minimal head `add` would create."""
+    text = read(os.path.join(TEMPLATE, rel))
+    if text is None:
+        text = "# %s\n\n## Active\n" % os.path.splitext(os.path.basename(rel))[0].capitalize()
+    if rel == "CLAUDE.md":
+        others = [s for n, s in m.ledgers.items() if n != "decisions"]
+        text = (text.replace("<project>", m.name)
+                .replace("{{HEADS}}", " -> ".join("`%s`" % s["file"] for s in m.ledgers.values()))
+                .replace("{{BINDS}}\n", "".join(
+                    "- Before %s: `grep -i '<keyword>' %s`. A line still %s binds.\n"
+                    % (s["binds"], s["file"], _or(s["statuses"]["open"])) for s in others))
+                .replace("{{BUDGETS}}", ", ".join("%s %s" % (n, kb(s["budget"])) for n, s in m.ledgers.items())))
+    text = text.replace("updated " + PLACEHOLDER, "updated %s" % today)
+    return re.sub(r"^As of: " + PLACEHOLDER, "As of: %s" % today, text, count=1, flags=re.M)
+
+
+def init(root, today, profile, out, hint=True):
+    """Drop the kit into root: ledger.toml, the heads its profile declares, history/ and docs/,
+    the CLAUDE.md blocks, the gitignore lines. Adds only what is missing; never overwrites."""
+    os.makedirs(root, exist_ok=True)
+    root = os.path.abspath(root)
+    w = out.write
+    added, kept = [], []
+    toml_path = os.path.join(root, "ledger.toml")
+    if os.path.isfile(toml_path):
+        declared = Manifest(root).profile
+        if profile and profile != declared:
+            w("ledger.toml already declares profile %r; edit it instead of passing --profile %s\n" % (declared, profile))
+            return 2
+        kept.append("ledger.toml")
+    else:
+        profile = profile or "core"
+        write(toml_path, '[project]\nname = "%s"\nprofile = "%s"\n\n[decider]\n'
+              'enabled = false   # may prompts from this project go to the decision model? (egress is per project)\n'
+              % (os.path.basename(root), profile))
+        added.append("ledger.toml (profile %s)" % profile)
+    m = Manifest(root)
+    for rel in ["continue.txt", "CLAUDE.md", "tasks/todo.md", "tasks/lessons.md"] + [s["file"] for s in m.ledgers.values()]:
+        if os.path.exists(os.path.join(root, rel)):
+            kept.append(rel)
+        else:
+            write(os.path.join(root, rel), template_text(rel, m, today))
+            added.append(rel)
+    os.makedirs(os.path.join(root, "docs"), exist_ok=True)
+    for d in ["continue", "todo", "lessons"] + list(m.ledgers):
+        os.makedirs(os.path.join(root, "history", d), exist_ok=True)
+    if "CLAUDE.md" in kept:  # an existing CLAUDE.md keeps its content and gains the blocks it lacks
+        cur = read(os.path.join(root, "CLAUDE.md")) or ""
+        tpl = template_text("CLAUDE.md", m, today)
+        rules = tpl[tpl.index("## Ledger rules"):tpl.index("## Hazards")].rstrip() + "\n"
+        for header, block in (("## Ledger rules", rules), ("## Hazards", tpl[tpl.index("## Hazards"):])):
+            if not re.search("^" + re.escape(header), cur, re.M):
+                cur = cur.rstrip("\n") + "\n\n" + block
+                added.append("CLAUDE.md (appended '%s' block)" % header)
+        write(os.path.join(root, "CLAUDE.md"), cur)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", root, *args], capture_output=True).returncode == 0
+
+    if git("rev-parse", "--is-inside-work-tree"):
+        gi = os.path.join(root, ".gitignore")
+        cur = read(gi) or ""
+        if "/history/" not in cur.splitlines():
+            sep = "" if not cur or cur.endswith("\n") else "\n"
+            write(gi, cur + sep + (read(os.path.join(TEMPLATE, "gitignore.append")) or ""))
+            added.append(".gitignore (appended /continue.txt, /history/)")
+        for t in ("continue.txt", "history"):
+            if git("ls-files", "--error-unmatch", t) and git("rm", "-r", "-q", "--cached", t):
+                added.append("git rm --cached %s" % t)
+    w("Ledger initialised in %s (profile %s)\n" % (root, m.profile))
+    for a in added:
+        w("  added:   %s\n" % a)
+    for k in kept:
+        w("  kept:    %s (already existed)\n" % k)
+    if hint:
+        others = [s["file"] for n, s in m.ledgers.items() if n != "decisions"]
+        w("\nNext: edit CLAUDE.md (project name + Hazards), then backfill tasks/decisions.md with the\n"
+          "decisions already made%s. Resume with /ledger:cont.\n"
+          "Existing project with history? Follow %s/MIGRATION.md.\n"
+          % (" and %s with what is in flight" % ", ".join(others) if others else "", os.path.dirname(TEMPLATE)))
+    return 0
+
+
+# ---------------------------------------------------------------- migrate
+def legacy_heads(root, facts):
+    """rel -> why, for every head MIGRATION.md step 1 peels whole: over LEGACY_FACTOR x its
+    budget, a lessons file with no ACTIVE block, a continue.txt with no HANDOFF pointer."""
+    legacy = {}
+    for rel, (n, b) in facts["sizes"].items():
+        if n > b * LEGACY_FACTOR:
+            legacy[rel] = "%s, %dx its budget" % (kb(n), n // b)
+    text = read(os.path.join(root, "tasks/lessons.md"))
+    if text and "## ACTIVE" not in text:
+        legacy.setdefault("tasks/lessons.md", "no ACTIVE block")
+    text = read(os.path.join(root, "continue.txt"))
+    if text and not re.search(r"^HANDOFF:", text, re.M):
+        legacy.setdefault("continue.txt", "self-contained, no HANDOFF pointer")
+    return legacy
+
+
+def migrate(root, today, out):
+    """Report the legacy peel plan from MIGRATION.md step 1. Writes nothing."""
+    F, facts = lint(root, today)
+    m = facts["manifest"]
+    w = out.write
+    w("MIGRATE DRY RUN  %s  %s\n" % (os.path.abspath(root), today))
+    plan = 0
+
+    def item(s):
+        nonlocal plan
+        plan += 1
+        w("%2d. %s\n" % (plan, s))
+
+    legacy = legacy_heads(root, facts)
+    for rel, why in legacy.items():
+        item("%s is %s: legacy peel, whole file verbatim into history/%s/%s-legacy-migration.md, "
+             "head reset to its template (migrate --apply does it)" % (rel, why, rel.split("/")[-1].split(".")[0], today))
+    for rel, (n, b) in facts["sizes"].items():
+        if b < n <= b * LEGACY_FACTOR:
+            item("%s is %s, over budget: hand peel (ledger peel -n shows terminal lines)" % (rel, kb(n)))
+    text = read(os.path.join(root, "tasks/todo.md"))
+    if text:
+        done = sum(1 for l in text.splitlines() if re.match(r"^\s*- \[[xX]\]", l))
+        closed = [h for h, lines in sections(text) if h and lines and
+                  not any(re.match(r"^\s*- \[ \]", l) for _, l in lines)
+                  and any(re.match(r"^\s*- \[[xX]\]", l) for _, l in lines)]
+        if done:
+            item("tasks/todo.md: %d done items and %d fully closed sections move verbatim to history/todo/"
+                 % (done, len(closed)))
+    if not m.present:
+        item("no ledger.toml: create one (profile core unless the project orders parts or deploys)")
+    for name, spec in m.ledgers.items():
+        if not os.path.isfile(os.path.join(root, spec["file"])):
+            item("no %s: create it and backfill (MIGRATION.md step 2/3)" % spec["file"])
+    claude = read(os.path.join(root, "CLAUDE.md")) or ""
+    if "## Ledger rules" not in claude:
+        item("CLAUDE.md lacks '## Ledger rules' (ledger-init.sh appends it)")
+    if "## Hazards" not in claude:
+        item("CLAUDE.md lacks '## Hazards' (ledger-init.sh appends it; fill from old lessons)")
+    w("%d step%s; %d lint finding%s today. Nothing written.\n"
+      % (plan, "" if plan == 1 else "s", len(F), "" if len(F) == 1 else "s"))
+    return 0
+
+
+def migrate_apply(root, today, profile, out):
+    """MIGRATION.md steps 0 and 1, mechanically: init adds what is missing, then every legacy head
+    is copied WHOLE and verbatim to history/<ledger>/<today>-legacy-migration.md and reset to its
+    template. Nothing is curated; open items are rebuilt by hand from the copy. A head that is
+    merely over budget is left for `ledger peel`."""
+    root = os.path.abspath(root)
+    w = out.write
+    w("MIGRATE APPLY  %s  %s\n" % (root, today))
+    rc = init(root, today, profile, out, hint=False)
+    if rc:
+        return rc
+    _, facts = lint(root, today)
+    m = facts["manifest"]
+    names = {s["file"]: n for n, s in m.ledgers.items()}
+    moved = 0
+    for rel, why in legacy_heads(root, facts).items():
+        dest = "history/%s/%s-legacy-migration.md" % (names.get(rel, rel.split("/")[-1].split(".")[0]), today)
+        if os.path.exists(os.path.join(root, dest)):
+            w("SKIP  %s (%s): %s already exists; move it aside first\n" % (rel, why, dest))
+            continue
+        write(os.path.join(root, dest), read(os.path.join(root, rel)))
+        head = template_text(rel, m, today)
+        if rel == "continue.txt":
+            head = re.sub(r"^HANDOFF:.*$", "HANDOFF: %s" % dest, head, count=1, flags=re.M)
+        write(os.path.join(root, rel), head)
+        moved += 1
+        w("MOVED %s (%s) -> %s, verbatim; head reset to its template%s\n"
+          % (rel, why, dest, "; rebuild ## Open by hand from the copy" if rel == "tasks/todo.md" else ""))
+    w("%d head%s peeled. tasks/ is git-tracked: say so in the commit message, naming the legacy-migration files.\n"
+      "Next: MIGRATION.md steps 2-5 (decisions backfill, the profile's ledgers, hazards, verify).\n"
+      % (moved, "" if moved == 1 else "s"))
+    return 0
+
+
+# ---------------------------------------------------------------- main
+def main(argv=None, out=sys.stdout, err=sys.stderr, stdin=sys.stdin):
+    ap = argparse.ArgumentParser(prog="ledger", description=__doc__.split("\n")[0])
+    ap.add_argument("--today", help="YYYY-MM-DD, for tests (default: today)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("status", help="dashboard for one project, or --all for every project")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("dirs", nargs="*")
+    l = sub.add_parser("lint", help="line-shape and budget findings; exit 1 if any")
+    l.add_argument("dir", nargs="?", default=".")
+    a = sub.add_parser("add", help="append one well-formed, dated line; refuses duplicates")
+    a.add_argument("ledger", help="decisions, parts, ... or lessons")
+    a.add_argument("keyword")
+    a.add_argument("text", nargs="+",
+                   help="'STATUS the choice -- over: x -- why: y' (quote it; a lesson has no STATUS)")
+    a.add_argument("--dir", default=".")
+    p = sub.add_parser("peel", help="move finished lines verbatim to history/")
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.add_argument("dir", nargs="?", default=".")
+    b = sub.add_parser("brief", help="the resume packet: dashboard, then heads, handoff, hazards")
+    b.add_argument("--hook", action="store_true", help="SessionStart hook: cwd from stdin JSON; silent off-project")
+    b.add_argument("dir", nargs="?", default=".")
+    sf = sub.add_parser("surface", help="ledger and hazard lines a prompt touches")
+    sf.add_argument("--hook", action="store_true", help="UserPromptSubmit hook: prompt + cwd from stdin JSON")
+    sf.add_argument("--decider", action="store_true",
+                    help="score with the decision model (falls back to grep, says why); "
+                         "with --hook the project's [decider] enabled flag decides instead")
+    sf.add_argument("text", nargs="*")
+    sf.add_argument("--dir", default=".")
+    g = sub.add_parser("grep", help="search ledgers, history and docs with synonyms expanded")
+    g.add_argument("word")
+    g.add_argument("dir", nargs="?", default=".")
+    sub.add_parser("check", help="PostToolUse hook: stdin JSON with cwd")
+    ini = sub.add_parser("init", help="drop the kit into a project: ledger.toml, the profile's heads, "
+                                      "history/, CLAUDE.md blocks, gitignore; never overwrites")
+    ini.add_argument("--profile", choices=sorted(PROFILES),
+                     help="core (default) | hardware | software | writing | research; an existing ledger.toml wins")
+    ini.add_argument("dir", nargs="?", default=".")
+    mg = sub.add_parser("migrate", help="legacy migration: --dry-run plans it, --apply does init + the verbatim peel")
+    mg.add_argument("--dry-run", action="store_true")
+    mg.add_argument("--apply", action="store_true")
+    mg.add_argument("--profile", choices=sorted(PROFILES), help="for the init step when ledger.toml is absent")
+    mg.add_argument("dir", nargs="?", default=".")
+    dc = sub.add_parser("decider", help="surfacing mode: status | on | off (this project's flag) | set (global backend)")
+    dc.add_argument("action", nargs="?", default="status", choices=["status", "on", "off", "set"])
+    dc.add_argument("--base-url", help="set: POST {base_url}/systemone; hosted or a local Jev-compatible server")
+    dc.add_argument("--api-key-env", help="set: name of the environment variable holding the key")
+    dc.add_argument("--model", default="", help="set: model id (default: the server's)")
+    dc.add_argument("--timeout-ms", type=int, default=800)
+    dc.add_argument("--dir", default=".")
+    a = ap.parse_args(argv)
+    today = parse_date(a.today) if a.today else dt.date.today()
+    if a.today and not today:
+        ap.error("--today must be YYYY-MM-DD")
+
+    if a.cmd == "lint":
+        F, _ = lint(a.dir, today)
+        for rel, n, code, msg in F:
+            out.write("%s:%s: %s %s\n" % (rel, n or "-", code, msg))
+        out.write("%d finding%s\n" % (len(F), "" if len(F) == 1 else "s"))
+        return 1 if F else 0
+    if a.cmd == "status":
+        if a.all:
+            parent = os.path.dirname(os.path.abspath(os.getcwd()))
+            status_all(a.dirs or sorted(glob.glob(os.path.join(parent, "*/"))), today, out)
+        else:
+            status_one(a.dirs[0] if a.dirs else ".", today, out)
+        return 0
+    if a.cmd == "add":
+        return add(a.dir, today, a.ledger, a.keyword, " ".join(a.text), out)
+    if a.cmd == "peel":
+        return peel(a.dir, today, a.dry_run, out)
+    if a.cmd in ("brief", "surface") and a.hook:
+        try:
+            data = json.load(stdin)
+        except Exception:
+            return 0
+        cwd = data.get("cwd") or os.getcwd()
+        if not is_project(cwd):
+            return 0
+        if a.cmd == "brief":
+            return brief(cwd, today, out)
+        return surface(cwd, data.get("prompt", ""), out, decider=Manifest(cwd).decider)
+    if a.cmd == "brief":
+        return brief(a.dir, today, out)
+    if a.cmd == "surface":
+        return surface(a.dir, " ".join(a.text), out, decider=a.decider)
+    if a.cmd == "grep":
+        return grep(a.dir, a.word, out)
+    if a.cmd == "check":
+        return check(today, stdin, err)
+    if a.cmd == "init":
+        return init(a.dir, today, a.profile, out)
+    if a.cmd == "decider":
+        return decider_cmd(a.dir, a.action, a, today, out)
+    if a.cmd == "migrate":
+        if a.apply:
+            return migrate_apply(a.dir, today, a.profile, out)
+        if not a.dry_run:
+            out.write("pass --dry-run (the plan, writes nothing) or --apply (init + verbatim peel); see MIGRATION.md\n")
+            return 2
+        return migrate(a.dir, today, out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

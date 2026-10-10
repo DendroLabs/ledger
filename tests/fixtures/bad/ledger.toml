@@ -1,0 +1,8 @@
+[project]
+name = "bad-fixture"
+profile = "hardware"
+
+[ledger.parts]
+file = "tasks/parts.md"
+budget = 4096
+colour = "orange"

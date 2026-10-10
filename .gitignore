@@ -1,0 +1,6 @@
+# Ledger continuity artifacts: session-to-session working state, never source
+/continue.txt
+/history/
+
+__pycache__/
+.DS_Store

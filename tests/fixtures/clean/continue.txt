@@ -1,0 +1,6 @@
+# CONTINUE (pointer) -- updated 2026-10-07
+
+HANDOFF: history/continue/2026-10-07-bench.md
+  ^ read IN FULL -- the continuation prompt. Resumes the bench power-up.
+
+STATUS: PSU on order, ETA 2026-10-14. Next action: wire the fuse holder.

@@ -1,0 +1,9 @@
+{
+  "name": "ledger",
+  "version": "0.1.0",
+  "description": "Continuity ledgers for long projects: budgeted heads, binding decisions, hooks that brief and surface them",
+  "author": {
+    "name": "Jaime McGauley"
+  },
+  "license": "MIT"
+}

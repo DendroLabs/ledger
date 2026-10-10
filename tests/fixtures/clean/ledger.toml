@@ -1,0 +1,9 @@
+[project]
+name = "clean-fixture"
+profile = "hardware"
+
+[decider]
+enabled = false
+
+[synonyms]
+psu = ["power supply", "mean well"]

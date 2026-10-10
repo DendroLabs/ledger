@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "ledger",
+  "description": "Ledger: continuity records that bind across sessions (decisions, parts, lessons, handoffs) with a stdlib CLI, hooks and skills.",
+  "owner": {
+    "name": "DendroLabs",
+    "url": "https://github.com/DendroLabs"
+  },
+  "plugins": [
+    {
+      "name": "ledger",
+      "description": "Continuity ledgers for long projects: budgeted heads, binding decisions, hooks that brief and surface them",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

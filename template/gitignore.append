@@ -1,0 +1,3 @@
+# Ledger continuity artifacts: session-to-session working state, never source
+/continue.txt
+/history/
