@@ -64,8 +64,10 @@ moment it happens. `ledger add` writes it with today's date and checks the shape
 ## How binding lines reach the model
 
 On every prompt, the UserPromptSubmit hook looks for ledger lines the prompt touches and prints
-them above your message, so Claude sees "DECIDED: 24V rail" before it suggests 12V. Two ways to
-do that lookup, and you choose:
+them above your message, so Claude sees "DECIDED: 24V rail" before it suggests 12V. Lessons ride
+along: the ACTIVE block and every one-line entry or `## [keyword]` heading under `history/lessons/`
+are matched by keyword, so a rule learned months ago surfaces the moment a prompt walks back into
+it, without living in the daily read. Ledger lines have two ways to be matched, and you choose:
 
 - **grep**, the default. Runs locally, sends nothing anywhere, needs no setup. It finds the
   right lines about half the time on the measured corpus and lets some noise through.
@@ -168,8 +170,9 @@ ledger peel [-n] [DIR]           moves terminal-status lines, [x] todo items and
 ledger brief [DIR]               the resume packet: dashboard first, then continue, handoff, todo,
                                  lessons ACTIVE, every ledger, hazards; never reads history/ otherwise
 ledger grep WORD [DIR]           search heads, history/ and docs/ with synonyms expanded
-ledger surface "prompt text"     the ledger and hazard lines a prompt touches (grep mode);
-                                 --decider scores them with the decision model, grep fallback
+ledger surface "prompt text"     the ledger, hazard and lesson lines a prompt touches (grep mode);
+                                 --decider scores ledger and hazard lines with the decision model,
+                                 grep fallback; lessons are always matched by keyword, never sent
 ledger decider status|on|off|set surfacing mode: see above
 ledger migrate --dry-run [DIR]   the legacy migration plan (MIGRATION.md); writes nothing
 ledger migrate --apply [--profile P] [DIR]

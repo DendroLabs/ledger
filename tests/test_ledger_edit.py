@@ -666,6 +666,56 @@ class Surface(unittest.TestCase):
         rc, out = run("surface", "hello", "--dir", os.path.join(FIX, "clean"))
         self.assertEqual((rc, out), (0, ""))
 
+    def test_active_lesson_surfaces_by_keyword_only(self):
+        rc, out = run("surface", "the pio build picked the wrong board", "--dir", os.path.join(FIX, "clean"))
+        self.assertIn("tasks/lessons.md:5  - 2026-10-01 [pio] PlatformIO silently ignores", out)
+        self.assertIn("a lesson line is a rule from a past failure", out)
+        rc, out = run("surface", "PlatformIO ignores the board key", "--dir", os.path.join(FIX, "clean"))
+        self.assertEqual(out, "")  # shared words are not enough for a lesson; the keyword is the index
+
+    def test_history_lessons_surface_newest_first_and_dedupe(self):
+        tmp = copy("clean")
+        try:
+            hist = os.path.join(tmp, "history", "lessons")
+            os.makedirs(hist)
+            with open(os.path.join(hist, "2026-09-01-peel.md"), "w") as f:
+                f.write("# peeled 2026-09-01\n\n"
+                        "- 2026-08-20 [esptool] esptool needs --before default_reset on this board -> history/lessons/x.md\n"
+                        "- 2026-10-01 [pio] PlatformIO silently ignores an unknown board key; assert on it -> history/lessons/2026-10-01-pio.md\n")
+            with open(os.path.join(hist, "2026-09-15-flash-notes.md"), "w") as f:
+                f.write("# 2026-09-15 flashing\n\n## [esptool] hold BOOT while esptool connects\n- prose detail that is not a candidate\n")
+            rc, out = run("surface", "flash it with esptool", "--dir", tmp)
+            self.assertEqual(rc, 0)
+            lines = [l for l in out.splitlines() if "esptool" in l]
+            self.assertEqual(len(lines), 2, out)
+            self.assertIn("history/lessons/2026-09-15-flash-notes.md:3  ## [esptool] hold BOOT", lines[0])  # newest file first
+            self.assertIn("history/lessons/2026-09-01-peel.md:3  - 2026-08-20 [esptool]", lines[1])
+            self.assertNotIn("prose detail", out)
+            rc, out = run("surface", "pio board", "--dir", tmp)
+            self.assertEqual(out.count("[pio]"), 1, out)  # the ACTIVE copy wins; the peeled duplicate is dropped
+            self.assertIn("tasks/lessons.md:5", out)
+        finally:
+            shutil.rmtree(tmp)
+
+    def test_compound_keyword_matches_when_every_part_is_in_the_prompt(self):
+        tmp = copy("clean")
+        try:
+            with open(os.path.join(tmp, "tasks", "lessons.md"), "a") as f:
+                f.write("- 2026-10-02 [write-tool] the Write tool needs a Read first -> history/lessons/2026-10-02-write.md\n"
+                        "- 2026-10-03 [ew-fetch] ew_fetch writes under research_output/; delete it -> history/lessons/x.md\n")
+            rc, out = run("surface", "the write tool refused to save the file", "--dir", tmp)
+            self.assertIn("[write-tool]", out)
+            rc, out = run("surface", "write the file now", "--dir", tmp)
+            self.assertNotIn("[write-tool]", out)  # one part alone is not a hit
+            rc, out = run("surface", "why did ew_fetch leave files behind", "--dir", tmp)
+            self.assertIn("[ew-fetch]", out)  # underscore spelling of the same compound
+            rc, out = run("surface", "the EW fetch result was short", "--dir", tmp)
+            self.assertIn("[ew-fetch]", out)  # a two-letter part matches as a whole word of the text
+            rc, out = run("surface", "fetch the page", "--dir", tmp)
+            self.assertNotIn("[ew-fetch]", out)
+        finally:
+            shutil.rmtree(tmp)
+
     def test_hook_mode_reads_prompt_and_cwd(self):
         out = io.StringIO()
         rc = ledger.main(["--today", TODAY, "surface", "--hook"], out=out, err=io.StringIO(),
