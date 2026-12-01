@@ -19,6 +19,9 @@ loader = importlib.machinery.SourceFileLoader("ledger_cli", BIN)
 spec = importlib.util.spec_from_loader("ledger_cli", loader)
 ledger = importlib.util.module_from_spec(spec)
 loader.exec_module(ledger)
+_SANDBOX = tempfile.mkdtemp()  # never read or write the developer's real ~/.config/ledger
+ledger.CONFIG = os.path.join(_SANDBOX, "config.toml")
+ledger.STATE = os.path.join(_SANDBOX, "state.json")
 
 
 def run(*argv):

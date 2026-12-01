@@ -14,6 +14,7 @@ import argparse
 import datetime as dt
 import glob
 import http.client
+import io
 import json
 import os
 import re
@@ -133,6 +134,8 @@ class Manifest:
                                   "unknown profile %r (one of %s)" % (self.profile, ", ".join(PROFILES))))
             self.profile = "core"
         self.decider = bool(data.get("decider", {}).get("enabled", False))
+        default = load_toml(CONFIG)[0].get("auto", {}).get("peel", True)  # machine default, project wins
+        self.auto_peel = bool(data.get("auto", {}).get("peel", default))
         self.synonyms = {k: [str(x) for x in v] for k, v in data.get("synonyms", {}).items()}
         self.ledgers = {k: dict(v) for k, v in PROFILES[self.profile].items()}
         for name, spec in data.get("ledger", {}).items():
@@ -609,6 +612,7 @@ def brief(root, today, out):
     out.write("===== dashboard =====\n")
     status_one(root, today, out)
     decider_hint(today, out)
+    auto_hint(today, out)
     out.write("\n")
 
     def show(title, text, rel=None):
@@ -916,6 +920,19 @@ def decider_hint(today, out):
     save_state(state)
 
 
+def auto_hint(today, out):
+    """One line, once per machine: auto peel is on, and here is the switch. A plugin runs nothing
+    at install, so the first brief is the install notice."""
+    state = load_state()
+    if state.get("auto-hint"):
+        return
+    out.write("Auto peel is on: when a head goes over budget, finished lines (ticked todo items, expired lessons,\n"
+              "terminal-status lines) move verbatim to history/. Turn it off with `[auto]` `peel = false` in a project's\n"
+              "ledger.toml, or in %s for every project. Shown once.\n" % CONFIG.replace(os.path.expanduser("~"), "~"))
+    state["auto-hint"] = str(today)
+    save_state(state)
+
+
 def decider_cmd(root, action, a, today, out):
     """Surfacing mode. status: what is configured; on/off: the per-project flag in ledger.toml;
     set: the global backend in CONFIG. Two plain files; nothing here needs a reinstall."""
@@ -989,9 +1006,10 @@ def decider_cmd(root, action, a, today, out):
 
 
 # ---------------------------------------------------------------- check (hook)
-def check(today, stdin, err):
-    """PostToolUse hook: report a head that is over budget AND grew. Exit 2 feeds the message
-    back to Claude; exit 0 is silent. First sighting of a file never nags (legacy projects)."""
+def check(today, stdin, out):
+    """PostToolUse hook: when a head is over budget AND grew, hand Claude a note as additionalContext
+    (exit 0, so the user sees no hook error; Claude tells them at the end of its reply). Unless
+    [auto] peel = false, the finished lines are moved first. First sighting never nags (legacy projects)."""
     try:
         data = json.load(stdin)
     except Exception:
@@ -999,21 +1017,38 @@ def check(today, stdin, err):
     cwd = data.get("cwd") or os.getcwd()
     if not is_project(cwd):
         return 0
-    _, facts = lint(cwd, today)
     state = load_state()
     prev = state.get(cwd, {})
-    cur = {rel: n for rel, (n, _) in facts["sizes"].items()}
+
+    def over():
+        sizes = lint(cwd, today)[1]["sizes"]
+        return sizes, [(rel, n, b) for rel, (n, b) in sizes.items() if n > b and n > prev.get(rel, n)]
+
+    sizes, grew = over()
+    auto = Manifest(cwd).auto_peel
     msgs = []
-    for rel, (n, budget) in facts["sizes"].items():
-        if n > budget and n > prev.get(rel, n):
-            msgs.append("HEAD BUDGET: %s is %s (budget %s) and grew. Report it and offer: "
-                        "peel (ledger peel -n shows what moves) or promote a rule out of the head."
-                        % (rel, kb(n), kb(budget)))
-    state[cwd] = cur
+    if grew and auto:
+        buf = io.StringIO()
+        peel(cwd, today, False, buf)
+        if not buf.getvalue().startswith("0 lines"):
+            msgs.append("LEDGER tidied itself (auto peel), nothing was lost:\n%s"
+                        "Mention this to the user in one short line at the end of your reply." % buf.getvalue())
+            sizes, grew = over()
+    for rel, n, budget in grew:
+        msgs.append(
+            "LEDGER: %s is %s, over its %s size budget. Nothing is broken or blocked: finish the current "
+            "task first. Then end your reply with a short plain note to the user saying which file is over, "
+            "that it only makes the session-start brief longer, and the one fix you propose. %s"
+            "If no finished line is left, name the specific lines you believe are finished and ask before "
+            "moving them; never move a line whose 'reopen if' can still happen."
+            % (rel, kb(n), kb(budget),
+               "" if auto else "Run `ledger peel -n` to see the finished lines that can move, and offer to "
+               "move them (auto peel is turned off here). "))
+    state[cwd] = {rel: n for rel, (n, _) in sizes.items()}
     save_state(state)
     if msgs:
-        err.write("\n".join(msgs) + "\n")
-        return 2
+        json.dump({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                          "additionalContext": "\n".join(msgs)}}, out)
     return 0
 
 
@@ -1297,7 +1332,7 @@ def main(argv=None, out=sys.stdout, err=sys.stderr, stdin=sys.stdin):
     if a.cmd == "grep":
         return grep(a.dir, a.word, out)
     if a.cmd == "check":
-        return check(today, stdin, err)
+        return check(today, stdin, out)
     if a.cmd == "init":
         return init(a.dir, today, a.profile, out)
     if a.cmd == "decider":

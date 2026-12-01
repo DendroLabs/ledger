@@ -180,8 +180,8 @@ ledger migrate --apply [--profile P] [DIR]
                                  ACTIVE block, continue.txt with no HANDOFF) is copied WHOLE and
                                  verbatim to history/<ledger>/<date>-legacy-migration.md and reset
                                  to its template; nothing curated, nothing merely over budget touched
-ledger check                     PostToolUse hook: stdin JSON; exit 2 with a message when a head
-                                 is over budget AND grew since last seen; silent otherwise
+ledger check                     PostToolUse hook: stdin JSON; a note to Claude (never a hook error)
+                                 when a head is over budget AND grew since last seen; silent otherwise
 ledger --today YYYY-MM-DD ...    fixes the clock, for tests
 ```
 
@@ -255,6 +255,22 @@ session for it; the decision backfill is the slow part and the valuable one.
 covered. A head is reported only when it is over budget AND grew since the hook last saw it, so
 legacy projects stay quiet until someone grows a head, and the peel that fixes one is never
 nagged. If a head is over budget, the fix is to peel, never to raise the budget.
+
+Auto peel is on by default, so most of the time there is nothing to report: when a head goes
+over budget, the hook moves what is finished by rule (ticked todo items, expired lessons, lines in
+a terminal status), verbatim, into `history/`, and Claude mentions it in one line. The first
+session after install says so once. To turn it off, in a project's `ledger.toml` or for every
+project in `~/.config/ledger/config.toml`:
+
+```
+[auto]
+peel = false                  # default true; the project file wins over the machine file
+```
+
+A line that needs judgment, such as a decision that may be done, is never moved without asking.
+When only such lines are left, the report is a note to Claude, not an error on your screen:
+Claude finishes what it was doing and ends its reply with one plain line saying which file is
+over and what it proposes.
 
 ## What Ledger does not do
 

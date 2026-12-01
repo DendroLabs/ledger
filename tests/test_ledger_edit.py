@@ -169,24 +169,39 @@ class Check(unittest.TestCase):
         shutil.rmtree(self.tmp)
 
     def hook(self):
-        err = io.StringIO()
-        rc = ledger.main(["--today", TODAY, "check"], out=io.StringIO(), err=err,
+        out = io.StringIO()
+        rc = ledger.main(["--today", TODAY, "check"], out=out, err=io.StringIO(),
                          stdin=io.StringIO(json.dumps({"cwd": self.tmp})))
-        return rc, err.getvalue()
+        self.assertEqual(rc, 0)  # never a hook error on the user's screen
+        if not out.getvalue():
+            return ""
+        return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
 
-    def test_silent_first_sighting_then_nags_on_growth(self):
+    def grow(self, line, times=1):
         with open(os.path.join(self.tmp, "tasks", "decisions.md"), "a") as f:
-            f.write("- 2026-10-01 [x] DECIDED: filler -- over: a -- why: b -- reopen if: c\n" * 150)
-        rc, msg = self.hook()
-        self.assertEqual((rc, msg), (0, ""))  # over budget but first sighting
-        with open(os.path.join(self.tmp, "tasks", "decisions.md"), "a") as f:
-            f.write("- 2026-10-02 [y] DECIDED: one more -- over: a -- why: b -- reopen if: c\n")
-        rc, msg = self.hook()
-        self.assertEqual(rc, 2)
-        self.assertIn("HEAD BUDGET: tasks/decisions.md is", msg)
+            f.write(line * times)
+
+    def test_silent_first_sighting_then_notes_on_growth(self):
+        with open(os.path.join(self.tmp, "ledger.toml"), "a") as f:
+            f.write("\n[auto]\npeel = false\n")
+        self.grow("- 2026-10-01 [x] DECIDED: filler -- over: a -- why: b -- reopen if: c\n", 150)
+        self.assertEqual(self.hook(), "")  # over budget but first sighting
+        self.grow("- 2026-10-02 [y] DECIDED: one more -- over: a -- why: b -- reopen if: c\n")
+        msg = self.hook()
+        self.assertIn("LEDGER: tasks/decisions.md is", msg)
         self.assertIn("ledger peel -n", msg)
-        rc, msg = self.hook()
-        self.assertEqual((rc, msg), (0, ""))  # steady state is silent
+        self.assertIn("end your reply", msg)
+        self.assertEqual(self.hook(), "")  # steady state is silent
+
+    def test_auto_peel_is_the_default_and_goes_quiet(self):
+        self.grow("- 2026-10-01 [x] SUPERSEDED: filler -- by: something newer\n", 150)
+        self.assertEqual(self.hook(), "")
+        self.grow("- 2026-10-02 [y] SUPERSEDED: one more -- by: something newer\n")
+        msg = self.hook()
+        self.assertIn("tidied itself", msg)
+        self.assertNotIn("over its", msg)  # the peel brought it back under budget
+        self.assertNotIn("SUPERSEDED", cat(self.tmp, "tasks/decisions.md"))
+        self.assertIn("[y] SUPERSEDED: one more", cat(self.tmp, "history/decisions/%s-peel.md" % TODAY))
 
     def test_non_project_is_silent(self):
         other = tempfile.mkdtemp()
@@ -465,6 +480,13 @@ class Decider(unittest.TestCase):
         rc, out = run("brief", self.tmp)
         self.assertNotIn("Surfacing is grep-only", out)
         self.assertIn("decider-hint", cat(self.tmp, "state.json"))
+
+    def test_brief_says_auto_peel_is_on_once_per_machine(self):
+        rc, out = run("brief", self.tmp)
+        self.assertIn("Auto peel is on", out)
+        self.assertIn("peel = false", out)
+        rc, out = run("brief", self.tmp)
+        self.assertNotIn("Auto peel is on", out)
         rc, out = run("decider", "set", "--base-url", "http://localhost:8008/v1", "--api-key-env", "LEDGER_TEST_KEY",
                       "--dir", self.tmp)
         os.remove(os.path.join(self.tmp, "state.json"))
