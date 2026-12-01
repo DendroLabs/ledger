@@ -24,6 +24,10 @@ that has a ledger, every session starts with a status dashboard and a resume pac
 you type is checked against the project's binding lines, and every write is checked against the
 head budgets. Projects without a ledger are left alone; the hooks are silent there.
 
+Ledger tidies itself by default: when a head goes over budget, finished lines move to `history/`
+on their own (auto peel). The first session after install says so once; see Budget enforcement
+for the switch.
+
 ## Quick start
 
 In a project folder, from a Claude Code prompt or a terminal (`<plugin root>` is the folder
@@ -202,6 +206,9 @@ profile = "hardware"          # core | hardware | software | writing | research
 
 [decider]
 enabled = false               # may this project send prompts to the decision model (default no)
+
+[auto]
+peel = true                   # move finished lines to history/ when a head goes over budget (default yes)
 
 [synonyms]
 psu = ["power supply", "mean well"]
